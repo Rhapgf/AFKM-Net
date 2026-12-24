@@ -4,6 +4,8 @@ import torch.nn.functional as F
 import math
 from typing import Optional
 from model.vmamba.vmamba import VSSBlock, LayerNorm2d
+
+
 class HermiteKANLayer(nn.Module):
     def __init__(
         self,
@@ -98,6 +100,8 @@ class HermiteKANPath(nn.Module):
         output = self.output_proj(x_kan)
         output = identity + self.output_scale * output
         return output
+
+
 class AdaptiveFeatureFusion(nn.Module):
     def __init__(self, dim: int, num_branches: int = 2):
         super(AdaptiveFeatureFusion, self).__init__()
@@ -127,7 +131,9 @@ class AdaptiveFeatureFusion(nn.Module):
 
         features_bchw = [f.permute(0, 3, 1, 2) for f in features]
 
-        global_context = self.global_pool(features_bchw[0]).squeeze(-1).squeeze(-1)
+        # Eq. (6): average the pooled branch descriptors, keeping C channels.
+        descriptors = [self.global_pool(f).flatten(1) for f in features_bchw]
+        global_context = torch.stack(descriptors, dim=0).mean(dim=0)
 
         branch_weights = self.weight_net(global_context)
 
@@ -142,7 +148,8 @@ class AdaptiveFeatureFusion(nn.Module):
 
         return output
 
-class HK-VSS(nn.Module):
+
+class HK_VSS(nn.Module):
     def __init__(
         self,
         hidden_dim: int,
@@ -151,13 +158,10 @@ class HK-VSS(nn.Module):
         kan_reduction: int = 4,
         use_vss: bool = True
     ):
-        super(HK-VSS, self).__init__()
+        super().__init__()
         self.hidden_dim = hidden_dim
-        self.use_vss = use_vss and VMAMBA_AVAILABLE
-        if VMAMBA_AVAILABLE:
-            self.norm = LayerNorm2d(hidden_dim)
-        else:
-            self.norm = nn.BatchNorm2d(hidden_dim)
+        self.use_vss = use_vss
+        self.norm = LayerNorm2d(hidden_dim)
         if self.use_vss:
             self.vss_branch = VSSBlock(
                 hidden_dim=hidden_dim,
@@ -193,10 +197,11 @@ class HK-VSS(nn.Module):
         x_norm = self.norm(x_bchw)
         x_bhwc = x_norm.permute(0, 2, 3, 1)
         if self.use_vss:
-            branch1_out = self.vss_branch(x_bhwc)
+            y_vss = self.vss_branch(x_bhwc)
         else:
-            branch1_out = self.vss_branch(x_norm).permute(0, 2, 3, 1)
-        branch2_out = self.kan_branch(x_bhwc)
-        fused = self.fusion([branch1_out, branch2_out])
+            y_vss = self.vss_branch(x_norm).permute(0, 2, 3, 1)
+        y_hk = self.kan_branch(x_bhwc)
+        # Weight order in Eq. (6): [w_HK, w_VSS].
+        fused = self.fusion([y_hk, y_vss])
         output = shortcut + self.drop_path(fused)
         return output
